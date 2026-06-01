@@ -9,7 +9,14 @@ export const getImageUrl = (path) => {
 export const fetchEvents = async () => {
   const response = await fetch(`${API_URL}/events`);
   if (!response.ok) throw new Error('Failed to fetch events');
-  return response.json();
+  const data = await response.json();
+  // Normalize EventSummaryResponse { event, areas } -> flat event object with eventAreas
+  return data.map(item => {
+    if (item && item.event) {
+      return { ...item.event, eventAreas: item.areas ?? [] };
+    }
+    return item; // already flat (backward compat)
+  });
 };
 
 export const fetchEventDetails = async (id) => {
