@@ -1,202 +1,469 @@
+import { useState } from 'react';
+
+// ─── helpers (same logic as virtual-store CheckoutPage) ─────────────────────
+
+function normalizeText(v = '') {
+  return String(v).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+
+function isVipZone(zone) {
+  return normalizeText(zone?.areaName ?? zone?.name ?? '').includes('vip');
+}
+
+function getVipZone(areas = []) {
+  return areas.find(a => isVipZone(a))
+    ?? [...areas].sort((a, b) => (b.price ?? 0) - (a.price ?? 0))[0]
+    ?? null;
+}
+
+function getGeneralZone(areas = [], vipZone) {
+  return areas.find(a =>
+    normalizeText(a.areaName ?? a.name ?? '').includes('general') &&
+    String(a.id) !== String(vipZone?.id)
+  ) ?? areas.find(a => String(a.id) !== String(vipZone?.id)) ?? vipZone ?? null;
+}
+
+function getSeatNumValue(seatNumber) {
+  const v = Number(String(seatNumber ?? '').replace(/[^0-9]/g, ''));
+  return Number.isFinite(v) ? v : 0;
+}
+
+function sortSeats(a, b) {
+  const rA = a.rowLabel ?? a.seatNumber ?? '';
+  const rB = b.rowLabel ?? b.seatNumber ?? '';
+  if (rA !== rB) return rA.localeCompare(rB, 'es', { numeric: true });
+  return getSeatNumValue(a.seatNumber) - getSeatNumValue(b.seatNumber);
+}
+
+/** Build positioned seats from a single area's seat list — same coordinate
+ *  system as the virtual store's buildVenueSeats(). */
+function buildPositionedSeats(area, allAreas) {
+  const vipZone    = getVipZone(allAreas);
+  const generalZone = getGeneralZone(allAreas, vipZone);
+  const seats = [...(area.areaSeats ?? [])].sort(sortSeats);
+
+  if (isVipZone(area) || String(area.id) === String(vipZone?.id)) {
+    // VIP: curved arc in front of stage
+    return seats.slice(0, 200).map((seat, index) => {
+      const row     = Math.floor(index / 20);
+      const col     = index % 20;
+      const side    = col < 10 ? 'left' : 'right';
+      const sideCol = side === 'left' ? col : col - 10;
+      const curve   = Math.abs(4.5 - sideCol) * (row < 3 ? 3.6 : 1.6);
+      const x = side === 'left'
+        ? 318 + sideCol * 28 - row * 2
+        : 696 + sideCol * 28 + row * 2;
+      const y = 220 + row * 34 + curve;
+      return { seat, x, y, zoneKind: 'vip', section: 'VIP' };
+    });
+  }
+
+  // General: left (60), right (60), rear (80)
+  const left = seats.slice(0, 60).map((seat, index) => {
+    const row = Math.floor(index / 6);
+    const col = index % 6;
+    return { seat, x: 92 + col * 33 - row * 3, y: 302 + row * 35, zoneKind: 'general', section: 'Left General' };
+  });
+  const right = seats.slice(60, 120).map((seat, index) => {
+    const row = Math.floor(index / 6);
+    const col = index % 6;
+    return { seat, x: 972 + col * 33 + row * 3, y: 302 + row * 35, zoneKind: 'general', section: 'Right General' };
+  });
+  const rear = seats.slice(120, 200).map((seat, index) => {
+    const row = Math.floor(index / 20);
+    const col = index % 20;
+    const arc = Math.abs(9.5 - col) * 1.3;
+    return { seat, x: 305 + col * 32, y: 618 + row * 34 + arc, zoneKind: 'general', section: 'Rear General' };
+  });
+
+  return [...left, ...right, ...rear];
+}
+
+// ─── Zone tab selector ──────────────────────────────────────────────────────
+function ZoneTab({ area, active, onClick }) {
+  const vip = isVipZone(area);
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      style={{
+        flex: '1 1 160px',
+        minHeight: '72px',
+        display: 'grid',
+        gap: '4px',
+        border: active
+          ? '2px solid #009990'
+          : '1px solid #dbe5ef',
+        borderRadius: '8px',
+        background: active
+          ? 'linear-gradient(135deg,rgba(0,153,144,.12),rgba(225,255,187,.26))'
+          : '#fff',
+        color: '#071426',
+        padding: '12px 16px',
+        textAlign: 'left',
+        cursor: 'pointer',
+        boxShadow: active ? '0 14px 34px rgba(0,153,144,.12)' : 'none',
+        transition: 'all .18s ease',
+      }}
+    >
+      <strong style={{ fontSize: '.95rem' }}>{area.areaName ?? area.name}</strong>
+      <span style={{ color: '#6b7890', fontSize: '.82rem', fontWeight: 800 }}>
+        {vip ? 'Frente al escenario' : 'Laterales y fondo'} · ${Number(area.price).toLocaleString()}
+      </span>
+    </button>
+  );
+}
+
+// ─── Main component ─────────────────────────────────────────────────────────
 export default function SeatMap({ areas, selectedSeats, onSeatToggle }) {
   if (!areas || areas.length === 0) return null;
 
-  // Colores distintivos para cada zona (adaptados a tu paleta)
-  const getZoneColors = (index) => {
-    const palette = [
-      { bg: 'var(--primary)', border: 'var(--primary-dark)', name: 'Azul' },
-      { bg: 'var(--secondary)', border: '#007a73', name: 'Verde' },
-      { bg: '#aa3bff', border: '#8a1bdf', name: 'Morado' },
-      { bg: '#e11d48', border: '#be123c', name: 'Rosa' },
-    ];
-    return palette[index % palette.length];
-  };
+  const vipZone     = getVipZone(areas);
+  const generalZone = getGeneralZone(areas, vipZone);
 
-  // Extraer la fila (letras al inicio) del número de asiento (ej: "A1" -> "A", "12" -> "Fila")
-  const getRow = (seatNumber) => {
-    const match = seatNumber.match(/^[A-Za-z]+/);
-    return match ? match[0] : 'General';
-  };
+  // Active zone: default to VIP if exists, else first area
+  const [activeAreaId, setActiveAreaId] = useState(String(vipZone?.id ?? areas[0]?.id ?? ''));
 
-  // SVG que dibuja una pequeña silla
-  const SeatShape = ({ color, isSelected }) => {
-    return (
-      <svg viewBox="0 0 24 24" style={{ width: '100%', height: '100%', pointerEvents: 'none' }}>
-        {/* Respaldo */}
-        <path d="M6 3h12a3 3 0 013 3v6H3V6a3 3 0 013-3z" fill={color} stroke="rgba(0,0,0,0.15)" strokeWidth="1.5" />
-        {/* Asiento base */}
-        <rect x="2" y="12" width="20" height="8" rx="2" fill={color} stroke="rgba(0,0,0,0.15)" strokeWidth="1.5" />
-        {/* Borde extra para seleccionados (opcional visualmente) */}
-        {isSelected && (
-          <rect x="0" y="1" width="24" height="22" rx="4" fill="none" stroke="currentColor" strokeWidth="2" opacity="0.3" />
-        )}
-      </svg>
-    );
-  };
+  const activeArea = areas.find(a => String(a.id) === activeAreaId) ?? areas[0];
+  const positioned = buildPositionedSeats(activeArea, areas);
 
-  // Procesar todas las áreas
-  const zones = areas.map((area, index) => {
-    const colors = getZoneColors(index);
-    const seats = area.areaSeats || [];
-    
-    // Agrupar asientos por fila dentro de la zona
-    const rows = seats.reduce((acc, seat) => {
-      const row = getRow(seat.seatNumber);
-      if (!acc[row]) acc[row] = [];
-      acc[row].push(seat);
-      return acc;
-    }, {});
+  // Canvas bounding box
+  const xs = positioned.map(p => p.x);
+  const ys = positioned.map(p => p.y);
+  const minX = xs.length ? Math.min(...xs) - 20 : 0;
+  const maxX = xs.length ? Math.max(...xs) + 46 : 1200;
+  const minY = ys.length ? Math.min(...ys) - 20 : 0;
+  const maxY = ys.length ? Math.max(...ys) + 46 : 760;
+  const canvasW = maxX - minX;
+  const canvasH = maxY - minY;
 
-    // Ordenar las filas alfabéticamente
-    const sortedRows = Object.keys(rows).sort();
-
-    return {
-      ...area,
-      colors,
-      rows: sortedRows.map(rowKey => ({
-        rowKey,
-        seats: rows[rowKey].sort((a, b) => {
-          // Intentar ordenar numéricamente si es posible
-          const numA = parseInt(a.seatNumber.replace(/\D/g, '')) || 0;
-          const numB = parseInt(b.seatNumber.replace(/\D/g, '')) || 0;
-          return numA - numB;
-        })
-      }))
-    };
-  });
+  const activeVip = isVipZone(activeArea) || String(activeArea.id) === String(vipZone?.id);
 
   return (
-    <div style={{ display: 'flex', gap: '2rem', flexWrap: 'wrap', alignItems: 'flex-start' }}>
-      
-      {/* ── MAPA DEL TEATRO (Izquierda) ── */}
-      <div style={{ 
-        flex: '1 1 60%', 
-        background: 'white', 
-        padding: '2rem', 
-        borderRadius: 'var(--radius-lg)', 
-        border: '1px solid var(--border)',
-        boxShadow: 'var(--shadow-sm)',
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'center',
-        gap: '2rem',
-        minWidth: '300px'
-      }}>
-        
-        {/* Renderizar cada zona como un bloque de filas centradas */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem', width: '100%' }}>
-          {zones.map((zone) => (
-            <div key={zone.id} style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', alignItems: 'center' }}>
-              {zone.rows.map((row) => (
-                <div key={row.rowKey} style={{ display: 'flex', justifyContent: 'center', gap: '4px', flexWrap: 'wrap' }}>
-                  {row.seats.map(seat => {
-                    const isSelected = selectedSeats.some(s => s.areaId === zone.id && s.seatNumber === seat.seatNumber);
-                    const isSold = seat.status === 'sold' || seat.status === 'reserved';
-                    
-                    let bg = isSold ? '#cbd5e1' : zone.colors.bg;
-                    let opacity = isSold ? 0.4 : 1;
-                    let transform = isSelected ? 'scale(1.2)' : 'scale(1)';
-                    // Si está seleccionado, aplicamos un color de la paleta para resaltar (verde lima si es oscuro, azul oscuro si es claro)
-                    if (isSelected && !isSold) {
-                      bg = 'var(--accent)'; 
-                    }
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', marginTop: '1rem' }}>
 
-                    return (
-                      <button
-                        key={seat.id}
-                        disabled={isSold}
-                        onClick={() => !isSold && onSeatToggle(zone, seat.seatNumber)}
-                        style={{
-                          width: '18px',  // Un poco más grande para que se vea la forma de la silla
-                          height: '18px',
-                          background: 'transparent',
-                          border: 'none',
-                          padding: 0,
-                          cursor: isSold ? 'not-allowed' : 'pointer',
-                          opacity: opacity,
-                          transform: transform,
-                          transition: 'transform 0.15s ease',
-                          color: isSelected ? 'var(--primary-dark)' : 'transparent' // Para el borde del SVG si es necesario
-                        }}
-                        title={`Zone: ${zone.areaName} | Seat: ${seat.seatNumber} | $${Number(zone.price).toLocaleString()}`}
-                        onMouseOver={(e) => !isSold && !isSelected && (e.currentTarget.style.transform = 'scale(1.2)')}
-                        onMouseOut={(e) => !isSold && !isSelected && (e.currentTarget.style.transform = 'scale(1)')}
-                      >
-                        <SeatShape color={bg} isSelected={isSelected} />
-                      </button>
-                    )
-                  })}
-                </div>
-              ))}
-            </div>
-          ))}
-        </div>
-
-        {/* ── ESCENARIO (Abajo) ── */}
-        <div style={{
-          background: 'var(--border)',
-          color: 'var(--text-muted)',
-          textAlign: 'center',
-          padding: '1rem 3rem',
-          marginTop: '1rem',
-          borderRadius: '4px',
-          fontWeight: 'bold',
-          letterSpacing: '2px',
-          fontSize: '0.9rem',
-          width: '60%',
-          boxShadow: 'inset 0 2px 4px rgba(0,0,0,0.05)'
-        }}>
-          ESCENARIO
-        </div>
+      {/* ── Zone tabs ── */}
+      <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+        {areas.map(area => (
+          <ZoneTab
+            key={area.id}
+            area={area}
+            active={String(area.id) === activeAreaId}
+            onClick={() => setActiveAreaId(String(area.id))}
+          />
+        ))}
       </div>
 
-      {/* ── LEYENDA Y PRECIOS (Derecha) ── */}
-      <div style={{ 
-        flex: '1 1 30%', 
-        background: 'white', 
-        padding: '1.5rem', 
-        borderRadius: 'var(--radius-lg)', 
-        border: '1px solid var(--border)',
-        boxShadow: 'var(--shadow-sm)'
+      {/* ── Seat picker shell ── */}
+      <div style={{
+        display: 'grid',
+        gap: '14px',
+        padding: '20px',
+        borderRadius: '8px',
+        border: '1px solid #dbe5ef',
+        background: 'linear-gradient(180deg,rgba(0,26,110,.04),rgba(0,153,144,.05)),#f8fbff',
       }}>
-        <div style={{ background: '#f8fafc', padding: '1rem', borderRadius: 'var(--radius-md)', textAlign: 'center', marginBottom: '1.5rem' }}>
-          <h4 style={{ margin: '0 0 0.5rem 0', color: 'var(--primary-dark)' }}>Select a seat</h4>
-          <p style={{ margin: 0, fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-            Haga clic en las sillas del mapa para elegir sus ubicaciones.
-          </p>
+
+        {/* Header */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <div>
+            <span style={{ color: '#009990', fontSize: '.74rem', fontWeight: 900, letterSpacing: '.08em', textTransform: 'uppercase' }}>
+              Seat map
+            </span>
+            <strong style={{ display: 'block', marginTop: '3px', color: '#071426', fontSize: '1.1rem' }}>
+              {activeArea?.areaName ?? activeArea?.name}
+            </strong>
+          </div>
+          <small style={{ color: '#6b7890', fontWeight: 800 }}>
+            {(activeArea?.areaSeats ?? []).length} seats in zone
+          </small>
         </div>
 
-        <h3 style={{ margin: '0 0 1rem 0', fontSize: '1.1rem', color: 'var(--primary-dark)', borderBottom: '2px solid var(--border)', paddingBottom: '0.5rem' }}>
-          Rangos de precios
-        </h3>
-        
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-          {zones.map(zone => (
-            <div key={zone.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                <div style={{ width: '16px', height: '16px' }}>
-                  <SeatShape color={zone.colors.bg} />
-                </div>
-                <span style={{ fontWeight: '500', color: 'var(--text-main)', fontSize: '0.95rem' }}>
-                  {zone.areaName.toUpperCase()}
-                </span>
-              </div>
-              <span style={{ color: 'var(--text-muted)', fontWeight: '500' }}>
-                ${Number(zone.price).toLocaleString()}
-              </span>
-            </div>
-          ))}
-          
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '0.5rem', paddingTop: '1rem', borderTop: '1px dashed var(--border)' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-              <div style={{ width: '16px', height: '16px', opacity: 0.5 }}>
-                <SeatShape color="#cbd5e1" />
-              </div>
-              <span style={{ color: 'var(--text-muted)', fontSize: '0.95rem' }}>Ocupado / Reservado</span>
-            </div>
+        {/* Stage */}
+        <div style={{ display: 'grid', justifyItems: 'center', gap: '8px' }}>
+          <div style={{
+            width: 'min(520px,86%)',
+            minHeight: '42px',
+            display: 'grid',
+            placeItems: 'center',
+            borderRadius: '999px 999px 16px 16px',
+            background: 'linear-gradient(135deg,#001A6E,#074799)',
+            color: '#fff',
+            fontSize: '.74rem',
+            fontWeight: 900,
+            letterSpacing: '.12em',
+            textTransform: 'uppercase',
+          }}>STAGE</div>
+          <div style={{
+            width: 'min(470px,76%)',
+            height: '24px',
+            borderRadius: '50%',
+            background: 'radial-gradient(ellipse,rgba(225,255,187,.5),rgba(0,153,144,.16) 48%,transparent 70%)',
+          }} />
+        </div>
+
+        {/* Mini zone overview */}
+        <div style={{
+          width: 'min(720px,100%)',
+          justifySelf: 'center',
+          display: 'grid',
+          gridTemplateColumns: 'minmax(150px,.8fr) 30px minmax(210px,1.25fr)',
+          alignItems: 'stretch',
+          gap: '10px',
+          padding: '12px',
+          border: '1px solid rgba(7,71,153,.12)',
+          borderRadius: '8px',
+          background: 'rgba(255,255,255,.9)',
+        }}>
+          {/* VIP pill */}
+          <button
+            type="button"
+            onClick={() => vipZone && setActiveAreaId(String(vipZone.id))}
+            style={{
+              minHeight: '72px',
+              display: 'grid',
+              gap: '4px',
+              alignContent: 'center',
+              border: activeVip ? '1px solid #009990' : '1px solid #dbe5ef',
+              borderRadius: '8px',
+              padding: '10px 12px',
+              background: 'linear-gradient(135deg,rgba(225,255,187,.9),rgba(0,153,144,.18))',
+              color: '#071426',
+              textAlign: 'center',
+              cursor: 'pointer',
+              boxShadow: activeVip ? '0 14px 34px rgba(0,153,144,.14)' : 'none',
+              alignSelf: 'start',
+            }}
+          >
+            <strong style={{ display: 'block', fontSize: '1rem' }}>VIP</strong>
+            <span style={{ display: 'block', color: '#6b7890', fontSize: '.74rem', fontWeight: 800 }}>Front of stage</span>
+          </button>
+
+          {/* Aisle */}
+          <div style={{
+            alignSelf: 'stretch',
+            position: 'relative',
+            display: 'grid',
+            placeItems: 'center',
+            borderRadius: '999px',
+            background: 'repeating-linear-gradient(180deg,rgba(7,71,153,.26) 0 10px,transparent 10px 18px)',
+          }}>
+            <span style={{ transform: 'rotate(90deg)', color: '#6b7890', fontSize: '.58rem', fontWeight: 900, textTransform: 'uppercase', whiteSpace: 'nowrap' }}>
+              Runway
+            </span>
           </div>
+
+          {/* General pill */}
+          <button
+            type="button"
+            onClick={() => generalZone && setActiveAreaId(String(generalZone.id))}
+            style={{
+              minHeight: '104px',
+              display: 'grid',
+              gap: '4px',
+              alignContent: 'center',
+              border: !activeVip ? '1px solid #009990' : '1px solid #dbe5ef',
+              borderRadius: '8px',
+              padding: '10px 12px',
+              background: 'linear-gradient(135deg,rgba(7,71,153,.08),rgba(255,255,255,.95))',
+              color: '#071426',
+              textAlign: 'center',
+              cursor: 'pointer',
+              boxShadow: !activeVip ? '0 14px 34px rgba(0,153,144,.14)' : 'none',
+            }}
+          >
+            <strong style={{ display: 'block', fontSize: '1rem' }}>General</strong>
+            <span style={{ display: 'block', color: '#6b7890', fontSize: '.74rem', fontWeight: 800 }}>Sides & rear</span>
+          </button>
+        </div>
+
+        {/* Legend */}
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center', gap: '14px', color: '#6b7890', fontSize: '.84rem', fontWeight: 800 }}>
+          {[
+            { cls: 'available', label: 'Available', bg: '#fff', border: '2px solid #009990' },
+            { cls: 'selected',  label: 'Selected',  bg: '#E1FFBB', border: '2px solid #001A6E' },
+            { cls: 'sold',      label: 'Unavailable', bg: '#cbd5e1', border: '1px solid #94a3b8' },
+          ].map(l => (
+            <span key={l.cls} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+              <i style={{ width: '14px', height: '14px', display: 'inline-block', borderRadius: '4px', background: l.bg, border: l.border }} />
+              {l.label}
+            </span>
+          ))}
+        </div>
+
+        {/* Seat canvas */}
+        <div style={{
+          position: 'relative',
+          overflowX: 'auto',
+          overflowY: 'auto',
+          maxHeight: '520px',
+          border: '1px solid rgba(7,71,153,.14)',
+          borderRadius: '8px',
+          padding: '16px',
+          background:
+            'linear-gradient(90deg,rgba(7,71,153,.16) 0 1px,transparent 1px calc(100% - 1px),rgba(7,71,153,.16) calc(100% - 1px)),' +
+            'linear-gradient(180deg,rgba(0,153,144,.05),rgba(255,255,255,.9) 38%,rgba(7,71,153,.04)),#f3f8fb',
+        }}>
+          {/* Static venue labels */}
+          <div style={{ position: 'relative', width: `${canvasW}px`, height: `${canvasH}px`, minWidth: '320px' }}>
+
+            {activeVip ? (
+              <>
+                <Label text="Green room" x={0}         y={0}   w={160} bg="rgba(7,71,153,.08)" />
+                <Label text="Main stage"  x={canvasW/2 - 100} y={0} w={200} bg="rgba(7,71,153,.12)" />
+                <Label text="Screen"     x={0}         y={120} w={100} bg="rgba(244,181,190,.6)" />
+                <Label text="Screen"     x={canvasW - 100} y={120} w={100} bg="rgba(244,181,190,.6)" />
+              </>
+            ) : (
+              <>
+                <Label text="Left General"  x={0}               y={canvasH / 2 - 40} w={110} bg="rgba(7,71,153,.08)" vertical />
+                <Label text="Right General" x={canvasW - 110}   y={canvasH / 2 - 40} w={110} bg="rgba(7,71,153,.08)" vertical />
+                <Label text="Rear General"  x={canvasW/2 - 80}  y={canvasH - 28}     w={160} bg="rgba(7,71,153,.08)" />
+                <Label text="North entry"   x={canvasW/2 - 50}  y={0}                w={100} bg="rgba(0,153,144,.08)" />
+                <Label text="Runway"        x={canvasW/2 - 40}  y={canvasH / 4}      w={80}  bg="rgba(244,181,190,.5)" vertical />
+              </>
+            )}
+
+            {/* Seats */}
+            {positioned.map(({ seat, x, y, zoneKind, section }) => {
+              const seatId    = String(seat.id ?? seat.seatNumber);
+              const isSold    = seat.status === 'sold' || seat.status === 'reserved';
+              const isSelected = selectedSeats.some(
+                s => s.areaId === activeArea.id && s.seatNumber === seat.seatNumber
+              );
+              const seatNum   = String(seat.seatNumber).replace(/^[A-Za-z]+/, '');
+
+              let bg     = '#ffffff';
+              let border = 'rgba(7,71,153,.18)';
+              let color  = '#074799';
+
+              if (isSold) {
+                bg = '#cbd5e1'; border = '#94a3b8'; color = '#64748b';
+              } else if (isSelected) {
+                bg = '#E1FFBB'; border = '#001A6E'; color = '#001A6E';
+              } else if (zoneKind === 'vip') {
+                border = 'rgba(0,153,144,.4)';
+              }
+
+              return (
+                <button
+                  key={seatId}
+                  type="button"
+                  disabled={isSold}
+                  title={`${section} · ${seat.seatNumber} · $${Number(activeArea.price).toLocaleString()}`}
+                  onClick={() => !isSold && onSeatToggle(activeArea, seat.seatNumber)}
+                  style={{
+                    position: 'absolute',
+                    left: `${x - minX}px`,
+                    top:  `${y - minY}px`,
+                    width: '26px',
+                    minHeight: '32px',
+                    display: 'grid',
+                    placeItems: 'center',
+                    borderRadius: '999px',
+                    border: `1px solid ${border}`,
+                    background: bg,
+                    color,
+                    fontSize: '.56rem',
+                    fontWeight: 900,
+                    cursor: isSold ? 'not-allowed' : 'pointer',
+                    transform: isSelected ? 'translateY(-2px) scale(1.12)' : 'none',
+                    boxShadow: isSelected
+                      ? '0 12px 26px rgba(0,26,110,.18)'
+                      : isSold ? 'none' : '0 4px 10px rgba(7,71,153,.08)',
+                    transition: 'transform .14s ease, box-shadow .14s ease, background .14s ease',
+                    zIndex: isSelected ? 2 : 1,
+                  }}
+                  onMouseEnter={e => {
+                    if (!isSold && !isSelected) {
+                      e.currentTarget.style.transform = 'translateY(-2px)';
+                      e.currentTarget.style.borderColor = '#009990';
+                      e.currentTarget.style.boxShadow = '0 10px 22px rgba(0,153,144,.16)';
+                    }
+                  }}
+                  onMouseLeave={e => {
+                    if (!isSold && !isSelected) {
+                      e.currentTarget.style.transform = 'none';
+                      e.currentTarget.style.borderColor = border;
+                      e.currentTarget.style.boxShadow = '0 4px 10px rgba(7,71,153,.08)';
+                    }
+                  }}
+                >
+                  {seatNum}
+                </button>
+              );
+            })}
+
+            {positioned.length === 0 && (
+              <div style={{
+                position: 'absolute', inset: 0,
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                color: '#6b7890', fontWeight: 800,
+              }}>
+                No seats configured for this zone.
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Selected seats strip */}
+        <div style={{
+          minHeight: '44px',
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          gap: '8px',
+          padding: '10px 14px',
+          border: '1px dashed rgba(7,71,153,.22)',
+          borderRadius: '8px',
+          background: '#fff',
+        }}>
+          {selectedSeats.length === 0
+            ? <span style={{ color: '#6b7890', fontWeight: 800, fontSize: '.88rem' }}>Select one or more seats from the map.</span>
+            : selectedSeats.map(s => (
+                <strong key={`${s.areaId}-${s.seatNumber}`} style={{
+                  minHeight: '30px',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  borderRadius: '999px',
+                  background: 'rgba(225,255,187,.65)',
+                  color: '#001A6E',
+                  padding: '0 10px',
+                  fontWeight: 900,
+                  fontSize: '.84rem',
+                }}>
+                  {s.seatNumber}
+                </strong>
+              ))
+          }
         </div>
       </div>
     </div>
-  )
+  );
+}
+
+// Tiny helper for venue labels
+function Label({ text, x, y, w, bg, vertical }) {
+  return (
+    <div style={{
+      position: 'absolute',
+      left: `${x}px`,
+      top: `${y}px`,
+      width: `${w}px`,
+      padding: '4px 6px',
+      borderRadius: '4px',
+      background: bg,
+      color: 'rgba(7,20,38,.52)',
+      fontSize: '.6rem',
+      fontWeight: 900,
+      textTransform: 'uppercase',
+      textAlign: 'center',
+      writingMode: vertical ? 'vertical-rl' : 'horizontal-tb',
+      whiteSpace: 'nowrap',
+      pointerEvents: 'none',
+    }}>
+      {text}
+    </div>
+  );
 }
